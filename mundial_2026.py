@@ -42,6 +42,7 @@ import os
 import itertools
 import unicodedata
 from collections import Counter, defaultdict
+from datetime import datetime, timezone, timedelta
 
 # ─────────────────────────────────────────────────────────────
 # GLOBAL CONSTANTS
@@ -336,6 +337,12 @@ TEAM_EXTRA_TIME: dict = {}
 # Official lineup confirmed {team_name: True} — set 75 min before kickoff
 # Raises confidence level in bot display; auto-set by auto_sync.py
 LINEUP_CONFIRMED: dict = {}
+
+# Recently applied manual result fingerprints. A short retention window prevents
+# accidental double entry from compounding attack/defense/form/fitness updates
+# without blocking a later rematch between the same teams.
+RESULT_UPDATE_HISTORY: dict = {}
+RESULT_DUPLICATE_WINDOW_HOURS = 24
 
 # ══════════════════════════════════════════════════════════════
 # 3. TACTICAL PROFILES
@@ -1533,10 +1540,15 @@ def _load_state():
         TEAM_EXTRA_TIME[team] = et
     for team, lc in state.get("lineup_confirmed", {}).items():
         LINEUP_CONFIRMED[team] = lc
+    RESULT_UPDATE_HISTORY.clear()
+    for key, recorded_at in state.get("result_update_history", {}).items():
+        RESULT_UPDATE_HISTORY[key] = recorded_at
+    _prune_result_update_history()
     _load_elo_ratings()
 
 
 def _save_state():
+    _prune_result_update_history()
     state = {
         "teams": {t: {"attack": p["attack"], "defense": p["defense"]}
                   for t, p in TEAMS.items()},
@@ -1553,9 +1565,29 @@ def _save_state():
         "yellow_cards":     dict(YELLOW_CARDS),
         "extra_time":       dict(TEAM_EXTRA_TIME),
         "lineup_confirmed": dict(LINEUP_CONFIRMED),
+        "result_update_history": dict(RESULT_UPDATE_HISTORY),
     }
     with open(STATE_FILE, "w") as f:
         json.dump(state, f, indent=2, ensure_ascii=False)
+
+
+def _parse_result_update_time(value):
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _prune_result_update_history(now=None):
+    now = now or datetime.now(timezone.utc)
+    cutoff = now - timedelta(hours=RESULT_DUPLICATE_WINDOW_HOURS)
+    for key, recorded_at in list(RESULT_UPDATE_HISTORY.items()):
+        parsed = _parse_result_update_time(recorded_at)
+        if parsed is None or parsed < cutoff:
+            RESULT_UPDATE_HISTORY.pop(key, None)
 
 
 # ══════════════════════════════════════════════════════════════
@@ -2421,8 +2453,24 @@ def predict_top_scorers(tournament_probs=None, n=20_000):
 # 14. LIVE UPDATE COMMANDS
 # ══════════════════════════════════════════════════════════════
 
+def _result_update_key(team_a, team_b, ga, gb):
+    sides = sorted(((team_a, int(ga)), (team_b, int(gb))), key=lambda item: item[0])
+    return f"{sides[0][0]}:{sides[0][1]}|{sides[1][0]}:{sides[1][1]}"
+
+
 def update_result(team_a, team_b, ga, gb, weight=0.32):
     """Bayesian-style parameter update after a real match result."""
+    now = datetime.now(timezone.utc)
+    _prune_result_update_history(now)
+    result_key = _result_update_key(team_a, team_b, ga, gb)
+    if result_key in RESULT_UPDATE_HISTORY:
+        recorded_at = _parse_result_update_time(RESULT_UPDATE_HISTORY[result_key])
+        if recorded_at is not None:
+            age_hours = (now - recorded_at).total_seconds() / 3600
+            print(f"\n  ⚠️  Result already applied {age_hours:.1f}h ago: {team_a} {ga}–{gb} {team_b}")
+            print("     Skipping duplicate update to avoid compounding model state.\n")
+            return False
+
     lam_a, lam_b, _ = expected_goals(team_a, team_b)
     ra = ga / max(lam_a, 0.01)
     rb = gb / max(lam_b, 0.01)
@@ -2449,10 +2497,12 @@ def update_result(team_a, team_b, ga, gb, weight=0.32):
     TEAM_EXTRA_TIME.pop(team_a, None)
     TEAM_EXTRA_TIME.pop(team_b, None)
 
+    RESULT_UPDATE_HISTORY[result_key] = now.isoformat()
     _save_state()
     print(f"\n  ✅ Updated after: {team_a} {ga}–{gb} {team_b}")
     print(f"     {team_a}: attack={TEAMS[team_a]['attack']:.3f}  defense={TEAMS[team_a]['defense']:.3f}  form={TEAM_FORM[team_a]:+d}")
     print(f"     {team_b}: attack={TEAMS[team_b]['attack']:.3f}  defense={TEAMS[team_b]['defense']:.3f}  form={TEAM_FORM[team_b]:+d}\n")
+    return True
 
 
 def injure_player(player_name):

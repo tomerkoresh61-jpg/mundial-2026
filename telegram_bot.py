@@ -797,8 +797,11 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ta = context.user_data["result_a"]
             tb = context.user_data["result_b"]
             ga = context.user_data["goals_a"]
-            mdl.update_result(ta, tb, ga, gb)
-            await reply(f"✅ תוצאה עודכנה: *{ta} {ga}–{gb} {tb}*")
+            applied = mdl.update_result(ta, tb, ga, gb)
+            if applied:
+                await reply(f"✅ תוצאה עודכנה: *{ta} {ga}–{gb} {tb}*")
+            else:
+                await reply(f"⚠️ התוצאה כבר עודכנה לאחרונה: *{ta} {ga}–{gb} {tb}*")
         except ValueError:
             await reply("❌ אנא הזן מספר.")
         context.user_data.clear()
